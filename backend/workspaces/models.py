@@ -23,7 +23,13 @@ class Workspace(models.Model):
         return self.name
 
 
+
 class WorkspaceMember(models.Model):
+
+    class Role(models.TextChoices):
+        OWNER = 'OWNER', 'Owner'
+        ADMIN = 'ADMIN', 'Admin'
+        MEMBER = 'MEMBER', 'Member'
 
     workspace = models.ForeignKey(
         Workspace,
@@ -37,10 +43,16 @@ class WorkspaceMember(models.Model):
         related_name='workspace_memberships'
     )
 
+    role = models.CharField(
+        max_length=10,
+        choices=Role.choices,
+        default=Role.MEMBER
+    )
+
     joined_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         unique_together = ('workspace', 'user')
 
     def __str__(self):
-        return f"{self.user.email} - {self.workspace.name}"
+        return f"{self.user.email} - {self.workspace.name} ({self.role})"

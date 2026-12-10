@@ -25,6 +25,7 @@ class WorkspaceSerializer(serializers.ModelSerializer):
         ]
 
 
+
 class WorkspaceMemberSerializer(serializers.ModelSerializer):
 
     class Meta:
@@ -34,10 +35,12 @@ class WorkspaceMemberSerializer(serializers.ModelSerializer):
             'id',
             'workspace',
             'user',
+            'role',
             'joined_at'
         ]
 
         read_only_fields = [
             'id',
+            'role',
             'joined_at'
         ]
