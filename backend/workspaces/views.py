@@ -9,7 +9,6 @@ from rest_framework.response import Response
 
 from .models import Workspace, WorkspaceMember
 from .serializers import WorkspaceSerializer, WorkspaceMemberSerializer
-
 from .permissions import (
     IsWorkspaceOwner,
     IsWorkspaceOwnerOrAdmin,
@@ -18,11 +17,9 @@ from .permissions import (
 
 
 class WorkspaceViewSet(viewsets.ModelViewSet):
-
     serializer_class = WorkspaceSerializer
 
     def get_permissions(self):
-
         if self.action == 'retrieve':
             permission_classes = [
                 permissions.IsAuthenticated,
@@ -49,19 +46,16 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
         return [permission() for permission in permission_classes]
 
     def get_queryset(self):
-
         return Workspace.objects.filter(
             Q(owner=self.request.user) |
             Q(members__user=self.request.user)
         ).distinct()
 
     def perform_create(self, serializer):
-
         serializer.save(owner=self.request.user)
 
     @action(detail=True, methods=['post'])
     def promote_to_admin(self, request, pk=None):
-
         workspace = self.get_object()
 
         user_id = request.data.get('user_id')
@@ -88,23 +82,63 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
 
 
 class WorkspaceMemberViewSet(viewsets.ModelViewSet):
-
     serializer_class = WorkspaceMemberSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
+    # Members can be listed, added and removed.
+    http_method_names = ['get', 'post', 'delete', 'head', 'options']
 
-        return WorkspaceMember.objects.filter(
-            workspace__owner=self.request.user
-        )
+    def get_queryset(self):
+        queryset = WorkspaceMember.objects.filter(
+            Q(workspace__owner=self.request.user) |
+            Q(workspace__members__user=self.request.user)
+        ).distinct()
+
+        workspace_id = self.request.query_params.get('workspace')
+
+        if workspace_id:
+            queryset = queryset.filter(workspace_id=workspace_id)
+
+        return queryset
 
     def perform_create(self, serializer):
-
         workspace = serializer.validated_data['workspace']
 
-        if workspace.owner != self.request.user:
+        is_owner = workspace.owner == self.request.user
+
+        is_admin = WorkspaceMember.objects.filter(
+            workspace=workspace,
+            user=self.request.user,
+            role=WorkspaceMember.Role.ADMIN
+        ).exists()
+
+        if not is_owner and not is_admin:
             raise PermissionDenied(
-                "You can only add members to your own workspace."
+                "Only workspace owners and admins can add members."
             )
 
         serializer.save(role=WorkspaceMember.Role.MEMBER)
+
+    def perform_destroy(self, instance):
+        workspace = instance.workspace
+
+        is_owner = workspace.owner == self.request.user
+
+        is_admin = WorkspaceMember.objects.filter(
+            workspace=workspace,
+            user=self.request.user,
+            role=WorkspaceMember.Role.ADMIN
+        ).exists()
+
+        if not is_owner and not is_admin:
+            raise PermissionDenied(
+                "Only workspace owners and admins can remove members."
+            )
+
+        # Only the workspace owner can remove an Admin.
+        if instance.role == WorkspaceMember.Role.ADMIN and not is_owner:
+            raise PermissionDenied(
+                "Only the workspace owner can remove an Admin."
+            )
+
+        instance.delete()

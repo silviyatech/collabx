@@ -7,7 +7,6 @@ class WorkspaceSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Workspace
-
         fields = [
             'id',
             'name',
@@ -25,8 +24,22 @@ class WorkspaceSerializer(serializers.ModelSerializer):
         ]
 
 
-
 class WorkspaceMemberSerializer(serializers.ModelSerializer):
+
+    user_first_name = serializers.CharField(
+        source='user.first_name',
+        read_only=True
+    )
+
+    user_last_name = serializers.CharField(
+        source='user.last_name',
+        read_only=True
+    )
+
+    user_email = serializers.EmailField(
+        source='user.email',
+        read_only=True
+    )
 
     class Meta:
         model = WorkspaceMember
@@ -35,12 +48,18 @@ class WorkspaceMemberSerializer(serializers.ModelSerializer):
             'id',
             'workspace',
             'user',
+            'user_first_name',
+            'user_last_name',
+            'user_email',
             'role',
             'joined_at'
         ]
 
         read_only_fields = [
             'id',
+            'user_first_name',
+            'user_last_name',
+            'user_email',
             'role',
             'joined_at'
         ]
