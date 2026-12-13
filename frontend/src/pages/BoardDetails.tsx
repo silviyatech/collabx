@@ -1,7 +1,20 @@
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { FormEvent, CSSProperties } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+
 import api from '../api/axios';
+
+import TaskComments, {
+    type RealtimeCommentEvent
+} from '../components/TaskComments';
+
+import ActivityHistory from '../components/ActivityHistory';
+
+import {
+    connectToBoardTasks,
+    type TaskWebSocketMessage
+} from '../api/websocket';
 
 interface BoardData {
     id: number;
@@ -41,6 +54,17 @@ function BoardDetails() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
 
+    // Latest columns without reconnecting the WebSocket.
+    const listsRef = useRef<BoardListData[]>([]);
+    listsRef.current = lists;
+
+    // Latest real-time comment event.
+    const [realtimeCommentEvent, setRealtimeCommentEvent] =
+        useState<RealtimeCommentEvent | null>(null);
+
+    // Refresh Activity History when a real-time event arrives.
+    const [activityRefreshKey, setActivityRefreshKey] = useState(0);
+
     // CREATE TASK
     const [showTaskForm, setShowTaskForm] = useState<number | null>(null);
     const [taskTitle, setTaskTitle] = useState('');
@@ -74,7 +98,10 @@ function BoardDetails() {
     const [deletingTaskId, setDeletingTaskId] = useState<number | null>(null);
     const [movingTaskId, setMovingTaskId] = useState<number | null>(null);
 
+    // ==========================================
     // LOAD BOARD DATA
+    // ==========================================
+
     const fetchBoardData = async () => {
         try {
             setLoading(true);
@@ -132,8 +159,141 @@ function BoardDetails() {
         }
     }, [currentBoardId]);
 
+    // ==========================================
+    // REAL-TIME WEBSOCKET UPDATES
+    // ==========================================
+
+    useEffect(() => {
+        if (!currentBoardId) return;
+
+        let socket: WebSocket | undefined;
+
+        try {
+            socket = connectToBoardTasks(
+                currentBoardId,
+
+                (message: TaskWebSocketMessage) => {
+
+                    if (message.board_id !== currentBoardId) {
+                        return;
+                    }
+
+                    // Every task or comment event refreshes activity history.
+                    setActivityRefreshKey((previousKey) => previousKey + 1);
+
+                    // ----------------------------------
+                    // COMMENT EVENTS
+                    // ----------------------------------
+
+                    if (
+                        message.action === 'COMMENT_CREATED' ||
+                        message.action === 'COMMENT_UPDATED' ||
+                        message.action === 'COMMENT_DELETED'
+                    ) {
+                        const commentData = message.task as {
+                            id: number;
+                            comment: RealtimeCommentEvent['comment'];
+                        };
+
+                        if (
+                            typeof commentData.id === 'number' &&
+                            commentData.comment &&
+                            typeof commentData.comment.id === 'number'
+                        ) {
+                            setRealtimeCommentEvent({
+                                action: message.action,
+                                task_id: commentData.id,
+                                comment: commentData.comment
+                            });
+                        }
+
+                        return;
+                    }
+
+                    // ----------------------------------
+                    // TASK EVENTS
+                    // ----------------------------------
+
+                    const incomingTask =
+                        message.task as unknown as TaskData;
+
+                    setTasks((previousTasks) => {
+
+                        // DELETE TASK
+                        if (message.action === 'DELETED') {
+                            return previousTasks.filter(
+                                (task) => task.id !== incomingTask.id
+                            );
+                        }
+
+                        // Ignore malformed task events.
+                        if (
+                            typeof incomingTask.id !== 'number' ||
+                            typeof incomingTask.board_list !== 'number'
+                        ) {
+                            return previousTasks;
+                        }
+
+                        const belongsToCurrentBoard =
+                            listsRef.current.some(
+                                (list) => list.id === incomingTask.board_list
+                            );
+
+                        // If task moves outside this board, remove it.
+                        if (!belongsToCurrentBoard) {
+                            return previousTasks.filter(
+                                (task) => task.id !== incomingTask.id
+                            );
+                        }
+
+                        // CREATE, UPDATE OR MOVE TASK
+                        const taskExists = previousTasks.some(
+                            (task) => task.id === incomingTask.id
+                        );
+
+                        if (taskExists) {
+                            return previousTasks.map((task) =>
+                                task.id === incomingTask.id
+                                    ? incomingTask
+                                    : task
+                            );
+                        }
+
+                        return [...previousTasks, incomingTask];
+                    });
+                },
+
+                (event) => {
+                    console.error(
+                        'Real-time connection error:',
+                        event
+                    );
+                }
+            );
+
+        } catch (err) {
+            console.error(
+                'Unable to establish WebSocket connection:',
+                err
+            );
+        }
+
+        return () => {
+            if (
+                socket &&
+                socket.readyState !== WebSocket.CLOSED
+            ) {
+                socket.close();
+            }
+        };
+
+    }, [currentBoardId]);
+
+    // ==========================================
     // CREATE COLUMN
-    const handleCreateList = async (e: React.FormEvent) => {
+    // ==========================================
+
+    const handleCreateList = async (e: FormEvent<HTMLFormElement>) => {
         e.preventDefault();
 
         if (!listName.trim()) {
@@ -182,7 +342,7 @@ function BoardDetails() {
 
     // UPDATE COLUMN
     const handleUpdateList = async (
-        e: React.FormEvent,
+        e: FormEvent<HTMLFormElement>,
         listId: number
     ) => {
         e.preventDefault();
@@ -255,9 +415,12 @@ function BoardDetails() {
         }
     };
 
+    // ==========================================
     // CREATE TASK
+    // ==========================================
+
     const handleCreateTask = async (
-        e: React.FormEvent,
+        e: FormEvent<HTMLFormElement>,
         listId: number
     ) => {
         e.preventDefault();
@@ -310,7 +473,7 @@ function BoardDetails() {
 
     // UPDATE TASK
     const handleUpdateTask = async (
-        e: React.FormEvent,
+        e: FormEvent<HTMLFormElement>,
         taskId: number
     ) => {
         e.preventDefault();
@@ -412,6 +575,10 @@ function BoardDetails() {
         return styles.lowPriority;
     };
 
+    // ==========================================
+    // LOADING AND ERROR STATES
+    // ==========================================
+
     if (loading) {
         return (
             <div style={styles.message}>
@@ -427,6 +594,10 @@ function BoardDetails() {
             </div>
         );
     }
+
+    // ==========================================
+    // UI
+    // ==========================================
 
     return (
         <div style={styles.page}>
@@ -658,8 +829,6 @@ function BoardDetails() {
                                         style={styles.taskCard}
                                     >
                                         {editingTaskId === task.id ? (
-
-                                            /* EDIT TASK FORM */
                                             <form
                                                 style={styles.editTaskForm}
                                                 onSubmit={(e) =>
@@ -755,10 +924,7 @@ function BoardDetails() {
                                                     Cancel
                                                 </button>
                                             </form>
-
                                         ) : (
-
-                                            /* NORMAL TASK CARD */
                                             <>
                                                 <h4 style={styles.taskTitle}>
                                                     {task.title}
@@ -792,9 +958,7 @@ function BoardDetails() {
                                                     <button
                                                         style={styles.editTaskButton}
                                                         onClick={() =>
-                                                            handleStartTaskEditing(
-                                                                task
-                                                            )
+                                                            handleStartTaskEditing(task)
                                                         }
                                                     >
                                                         Edit Task
@@ -848,19 +1012,23 @@ function BoardDetails() {
                                                         Moving task...
                                                     </p>
                                                 )}
+
+                                                {/* TASK COMMENTS */}
+                                                <TaskComments
+                                                    taskId={task.id}
+                                                    realtimeEvent={realtimeCommentEvent}
+                                                />
                                             </>
                                         )}
                                     </div>
                                 ))
                             )}
-
                         </div>
                     );
                 })}
 
                 {/* ADD NEW COLUMN */}
                 <div style={styles.addColumnContainer}>
-
                     {!showListForm ? (
                         <button
                             style={styles.addColumnButton}
@@ -913,10 +1081,15 @@ function BoardDetails() {
                             </button>
                         </form>
                     )}
-
                 </div>
-
             </div>
+
+            {/* TASK ACTIVITY HISTORY */}
+            <ActivityHistory
+                workspaceId={workspaceId}
+                refreshKey={activityRefreshKey}
+            />
+
         </div>
     );
 }
@@ -926,8 +1099,7 @@ function BoardDetails() {
 // WARM TERRACOTTA STYLES
 // ==========================================
 
-const styles: { [key: string]: React.CSSProperties } = {
-
+const styles: { [key: string]: CSSProperties } = {
     page: {
         minHeight: '100vh',
         backgroundColor: '#F1E5D7',
@@ -935,7 +1107,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         fontFamily: 'Arial, sans-serif',
         color: '#49352D'
     },
-
     header: {
         display: 'flex',
         justifyContent: 'space-between',
@@ -944,18 +1115,15 @@ const styles: { [key: string]: React.CSSProperties } = {
         gap: '15px',
         marginBottom: '35px'
     },
-
     heading: {
         color: '#593528',
         fontSize: '30px',
         margin: 0
     },
-
     subtitle: {
         color: '#806B5F',
         marginTop: '8px'
     },
-
     backButton: {
         padding: '11px 18px',
         backgroundColor: '#593528',
@@ -964,16 +1132,13 @@ const styles: { [key: string]: React.CSSProperties } = {
         borderRadius: '8px',
         cursor: 'pointer'
     },
-
     boardInfo: {
         marginBottom: '25px'
     },
-
     sectionTitle: {
         color: '#593528',
         marginBottom: '5px'
     },
-
     kanbanContainer: {
         display: 'flex',
         alignItems: 'flex-start',
@@ -981,7 +1146,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         overflowX: 'auto',
         paddingBottom: '25px'
     },
-
     column: {
         backgroundColor: '#E8D8C8',
         minWidth: '290px',
@@ -990,33 +1154,28 @@ const styles: { [key: string]: React.CSSProperties } = {
         borderRadius: '12px',
         minHeight: '350px'
     },
-
     columnHeader: {
         display: 'flex',
         justifyContent: 'space-between',
         alignItems: 'center',
         marginBottom: '15px'
     },
-
     columnTitle: {
         color: '#593528',
         margin: 0,
         fontSize: '18px'
     },
-
     taskCount: {
         backgroundColor: '#D9C5B5',
         padding: '5px 10px',
         borderRadius: '20px',
         fontSize: '12px'
     },
-
     columnActions: {
         display: 'flex',
         gap: '7px',
         marginBottom: '12px'
     },
-
     editButton: {
         flex: 1,
         padding: '8px 5px',
@@ -1027,7 +1186,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         cursor: 'pointer',
         fontSize: '11px'
     },
-
     deleteButton: {
         flex: 1,
         padding: '8px 5px',
@@ -1038,7 +1196,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         cursor: 'pointer',
         fontSize: '11px'
     },
-
     addTaskButton: {
         width: '100%',
         padding: '11px',
@@ -1049,7 +1206,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         cursor: 'pointer',
         marginBottom: '15px'
     },
-
     taskCard: {
         backgroundColor: '#FFFCF8',
         padding: '16px',
@@ -1058,19 +1214,16 @@ const styles: { [key: string]: React.CSSProperties } = {
         border: '1px solid #D9C5B5',
         boxShadow: '0 2px 6px rgba(89,53,40,0.06)'
     },
-
     taskTitle: {
         color: '#593528',
         margin: '0 0 10px',
         fontSize: '15px'
     },
-
     taskDescription: {
         color: '#806B5F',
         fontSize: '13px',
         lineHeight: '1.5'
     },
-
     highPriority: {
         backgroundColor: '#F6D4CC',
         color: '#A33124',
@@ -1079,7 +1232,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         fontSize: '11px',
         fontWeight: 'bold'
     },
-
     mediumPriority: {
         backgroundColor: '#F4E2B9',
         color: '#805B19',
@@ -1088,7 +1240,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         fontSize: '11px',
         fontWeight: 'bold'
     },
-
     lowPriority: {
         backgroundColor: '#DCE8D5',
         color: '#42633A',
@@ -1097,26 +1248,22 @@ const styles: { [key: string]: React.CSSProperties } = {
         fontSize: '11px',
         fontWeight: 'bold'
     },
-
     dueDate: {
         fontSize: '12px',
         color: '#806B5F',
         marginTop: '12px'
     },
-
     taskId: {
         fontSize: '11px',
         color: '#A18B7D',
         marginBottom: '12px'
     },
-
     taskActions: {
         display: 'flex',
         gap: '8px',
         marginTop: '12px',
         marginBottom: '15px'
     },
-
     editTaskButton: {
         flex: 1,
         padding: '9px',
@@ -1127,7 +1274,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         cursor: 'pointer',
         fontSize: '12px'
     },
-
     deleteTaskButton: {
         flex: 1,
         padding: '9px',
@@ -1138,7 +1284,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         cursor: 'pointer',
         fontSize: '12px'
     },
-
     moveSelect: {
         width: '100%',
         padding: '9px',
@@ -1148,25 +1293,21 @@ const styles: { [key: string]: React.CSSProperties } = {
         borderRadius: '6px',
         color: '#593528'
     },
-
     movingText: {
         fontSize: '12px',
         color: '#A65A3A'
     },
-
     editTaskForm: {
         backgroundColor: '#F1E5D7',
         padding: '12px',
         borderRadius: '8px'
     },
-
     taskForm: {
         backgroundColor: '#FFFCF8',
         padding: '13px',
         borderRadius: '9px',
         marginBottom: '15px'
     },
-
     input: {
         width: '100%',
         padding: '10px',
@@ -1175,7 +1316,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         borderRadius: '6px',
         boxSizing: 'border-box'
     },
-
     textarea: {
         width: '100%',
         minHeight: '65px',
@@ -1186,14 +1326,12 @@ const styles: { [key: string]: React.CSSProperties } = {
         boxSizing: 'border-box',
         fontFamily: 'Arial, sans-serif'
     },
-
     label: {
         display: 'block',
         color: '#806B5F',
         fontSize: '12px',
         marginBottom: '5px'
     },
-
     createButton: {
         width: '100%',
         padding: '10px',
@@ -1203,7 +1341,6 @@ const styles: { [key: string]: React.CSSProperties } = {
         borderRadius: '6px',
         cursor: 'pointer'
     },
-
     cancelButton: {
         width: '100%',
         padding: '10px',
@@ -1214,12 +1351,10 @@ const styles: { [key: string]: React.CSSProperties } = {
         borderRadius: '6px',
         cursor: 'pointer'
     },
-
     addColumnContainer: {
         minWidth: '250px',
         width: '250px'
     },
-
     addColumnButton: {
         width: '100%',
         padding: '15px',
@@ -1231,21 +1366,18 @@ const styles: { [key: string]: React.CSSProperties } = {
         fontWeight: 'bold',
         fontSize: '14px'
     },
-
     listForm: {
         backgroundColor: '#E8D8C8',
         padding: '18px',
         borderRadius: '12px',
         border: '1px solid #D9C5B5'
     },
-
     emptyText: {
         textAlign: 'center',
         color: '#806B5F',
         fontSize: '13px',
         padding: '20px 0'
     },
-
     emptyState: {
         backgroundColor: '#FFFCF8',
         padding: '30px',
@@ -1253,13 +1385,11 @@ const styles: { [key: string]: React.CSSProperties } = {
         textAlign: 'center',
         minWidth: '250px'
     },
-
     message: {
         padding: '50px',
         textAlign: 'center',
         color: '#806B5F'
     },
-
     error: {
         color: '#B42318',
         backgroundColor: '#FDE8E5',

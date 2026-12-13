@@ -1,6 +1,9 @@
 
 from django.db.models import Q
 
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+
 from rest_framework import viewsets, permissions
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission
@@ -43,6 +46,25 @@ class TaskViewSet(viewsets.ModelViewSet):
 
     ordering = ['position', 'created_at']
 
+    def broadcast_task_event(self, board_id, action, task_data):
+
+        channel_layer = get_channel_layer()
+
+        if channel_layer is None:
+            return
+
+        async_to_sync(channel_layer.group_send)(
+            f'board_{board_id}',
+            {
+                'type': 'task.update',
+                'data': {
+                    'action': action,
+                    'board_id': board_id,
+                    'task': task_data
+                }
+            }
+        )
+
     def get_permissions(self):
 
         if self.action in ['list', 'retrieve']:
@@ -71,7 +93,6 @@ class TaskViewSet(viewsets.ModelViewSet):
             Q(board_list__board__workspace__members__user=self.request.user)
         ).distinct()
 
-        # PRIORITY FILTERING
         priority = self.request.query_params.get('priority')
 
         if priority:
@@ -79,7 +100,6 @@ class TaskViewSet(viewsets.ModelViewSet):
                 priority__iexact=priority
             )
 
-        # ASSIGNED USER FILTERING
         assigned_to = self.request.query_params.get('assigned_to')
 
         if assigned_to:
@@ -87,7 +107,6 @@ class TaskViewSet(viewsets.ModelViewSet):
                 assigned_to_id=assigned_to
             )
 
-        # BOARD LIST FILTERING
         board_list = self.request.query_params.get('board_list')
 
         if board_list:
@@ -150,11 +169,18 @@ class TaskViewSet(viewsets.ModelViewSet):
             details=f"Task '{task.title}' was created."
         )
 
+        self.broadcast_task_event(
+            task.board_list.board_id,
+            'CREATED',
+            self.get_serializer(task).data
+        )
+
     def perform_update(self, serializer):
 
         instance = self.get_object()
 
         old_list = instance.board_list
+
         new_list = serializer.validated_data.get(
             'board_list',
             old_list
@@ -163,13 +189,11 @@ class TaskViewSet(viewsets.ModelViewSet):
         old_workspace = old_list.board.workspace
         new_workspace = new_list.board.workspace
 
-        # Prevent moving a task across workspaces.
         if old_workspace.id != new_workspace.id:
             raise ValidationError(
                 "Tasks can only be moved between columns in the same workspace."
             )
 
-        # Validate the assigned user.
         assigned_to = serializer.validated_data.get(
             'assigned_to',
             instance.assigned_to
@@ -180,10 +204,15 @@ class TaskViewSet(viewsets.ModelViewSet):
             new_workspace
         )
 
+        old_board_id = old_list.board_id
+
         task = serializer.save()
 
-        # Record whether the task was moved.
+        new_board_id = task.board_list.board_id
+
         if old_list.id != new_list.id:
+
+            action = 'MOVED'
 
             TaskActivity.objects.create(
                 task=task,
@@ -199,6 +228,8 @@ class TaskViewSet(viewsets.ModelViewSet):
 
         else:
 
+            action = 'UPDATED'
+
             TaskActivity.objects.create(
                 task=task,
                 workspace=new_workspace,
@@ -208,10 +239,28 @@ class TaskViewSet(viewsets.ModelViewSet):
                 details=f"Task '{task.title}' was updated."
             )
 
+        task_data = self.get_serializer(task).data
+
+        self.broadcast_task_event(
+            old_board_id,
+            action,
+            task_data
+        )
+
+        if new_board_id != old_board_id:
+
+            self.broadcast_task_event(
+                new_board_id,
+                action,
+                task_data
+            )
+
     def perform_destroy(self, instance):
 
         task_title = instance.title
         workspace = instance.board_list.board.workspace
+        board_id = instance.board_list.board_id
+        task_id = instance.id
 
         TaskActivity.objects.create(
             task=instance,
@@ -220,6 +269,15 @@ class TaskViewSet(viewsets.ModelViewSet):
             user=self.request.user,
             action="DELETED",
             details=f"Task '{task_title}' was deleted."
+        )
+
+        self.broadcast_task_event(
+            board_id,
+            'DELETED',
+            {
+                'id': task_id,
+                'title': task_title
+            }
         )
 
         instance.delete()
@@ -282,6 +340,30 @@ class TaskCommentViewSet(viewsets.ModelViewSet):
             Q(task__board_list__board__workspace__members__user=self.request.user)
         ).distinct()
 
+    def broadcast_comment_event(self, task, action, comment_data):
+
+        channel_layer = get_channel_layer()
+
+        if channel_layer is None:
+            return
+
+        board_id = task.board_list.board_id
+
+        async_to_sync(channel_layer.group_send)(
+            f'board_{board_id}',
+            {
+                'type': 'task.update',
+                'data': {
+                    'action': action,
+                    'board_id': board_id,
+                    'task': {
+                        'id': task.id,
+                        'comment': comment_data
+                    }
+                }
+            }
+        )
+
     def perform_create(self, serializer):
 
         task = serializer.validated_data['task']
@@ -300,7 +382,69 @@ class TaskCommentViewSet(viewsets.ModelViewSet):
                 "Only workspace members can comment on tasks."
             )
 
-        serializer.save(user=self.request.user)
+        comment = serializer.save(user=self.request.user)
+
+        TaskActivity.objects.create(
+            task=task,
+            workspace=workspace,
+            task_title=task.title,
+            user=self.request.user,
+            action="COMMENTED",
+            details=f"A comment was added to task '{task.title}'."
+        )
+
+        self.broadcast_comment_event(
+            task,
+            'COMMENT_CREATED',
+            self.get_serializer(comment).data
+        )
+
+    def perform_update(self, serializer):
+
+        comment = self.get_object()
+        task = comment.task
+        workspace = task.board_list.board.workspace
+
+        updated_comment = serializer.save()
+
+        TaskActivity.objects.create(
+            task=task,
+            workspace=workspace,
+            task_title=task.title,
+            user=self.request.user,
+            action="COMMENT_UPDATED",
+            details=f"A comment on task '{task.title}' was updated."
+        )
+
+        self.broadcast_comment_event(
+            task,
+            'COMMENT_UPDATED',
+            self.get_serializer(updated_comment).data
+        )
+
+    def perform_destroy(self, instance):
+
+        task = instance.task
+        workspace = task.board_list.board.workspace
+
+        comment_data = self.get_serializer(instance).data
+
+        TaskActivity.objects.create(
+            task=task,
+            workspace=workspace,
+            task_title=task.title,
+            user=self.request.user,
+            action="COMMENT_DELETED",
+            details=f"A comment on task '{task.title}' was deleted."
+        )
+
+        self.broadcast_comment_event(
+            task,
+            'COMMENT_DELETED',
+            comment_data
+        )
+
+        instance.delete()
 
 
 # ==========================================
