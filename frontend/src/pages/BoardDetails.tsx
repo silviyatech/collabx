@@ -30,6 +30,14 @@ interface BoardListData {
     position: number;
 }
 
+interface WorkspaceMemberData {
+    id: number;
+    workspace: number;
+    user: number;
+    role: 'OWNER' | 'ADMIN' | 'MEMBER';
+    joined_at: string;
+}
+
 interface TaskData {
     id: number;
     title: string;
@@ -41,6 +49,13 @@ interface TaskData {
     position: number;
 }
 
+type SortOption =
+    | 'DEFAULT'
+    | 'DUE_ASC'
+    | 'DUE_DESC'
+    | 'NEWEST'
+    | 'OLDEST';
+
 function BoardDetails() {
     const { id, boardId } = useParams();
     const navigate = useNavigate();
@@ -51,18 +66,20 @@ function BoardDetails() {
     const [board, setBoard] = useState<BoardData | null>(null);
     const [lists, setLists] = useState<BoardListData[]>([]);
     const [tasks, setTasks] = useState<TaskData[]>([]);
+    const [workspaceMembers, setWorkspaceMembers] =
+        useState<WorkspaceMemberData[]>([]);
+
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
 
-    // Latest columns without reconnecting the WebSocket.
+    // Keep latest columns available to WebSocket callbacks.
     const listsRef = useRef<BoardListData[]>([]);
     listsRef.current = lists;
 
-    // Latest real-time comment event.
+    // Real-time comment events.
     const [realtimeCommentEvent, setRealtimeCommentEvent] =
         useState<RealtimeCommentEvent | null>(null);
 
-    // Refresh Activity History when a real-time event arrives.
     const [activityRefreshKey, setActivityRefreshKey] = useState(0);
 
     // CREATE TASK
@@ -72,6 +89,7 @@ function BoardDetails() {
     const [taskPriority, setTaskPriority] =
         useState<'LOW' | 'MEDIUM' | 'HIGH'>('MEDIUM');
     const [taskDueDate, setTaskDueDate] = useState('');
+    const [taskAssignedTo, setTaskAssignedTo] = useState('');
     const [creating, setCreating] = useState(false);
 
     // CREATE COLUMN
@@ -92,11 +110,19 @@ function BoardDetails() {
     const [editTaskPriority, setEditTaskPriority] =
         useState<'LOW' | 'MEDIUM' | 'HIGH'>('MEDIUM');
     const [editTaskDueDate, setEditTaskDueDate] = useState('');
+    const [editTaskAssignedTo, setEditTaskAssignedTo] = useState('');
     const [updatingTask, setUpdatingTask] = useState(false);
 
     // DELETE AND MOVE TASK
     const [deletingTaskId, setDeletingTaskId] = useState<number | null>(null);
     const [movingTaskId, setMovingTaskId] = useState<number | null>(null);
+
+    // SEARCH, FILTERS AND SORTING
+    const [searchTerm, setSearchTerm] = useState('');
+    const [priorityFilter, setPriorityFilter] = useState('ALL');
+    const [assignedFilter, setAssignedFilter] = useState('ALL');
+    const [columnFilter, setColumnFilter] = useState('ALL');
+    const [sortBy, setSortBy] = useState<SortOption>('DEFAULT');
 
     // ==========================================
     // LOAD BOARD DATA
@@ -107,21 +133,40 @@ function BoardDetails() {
             setLoading(true);
             setError('');
 
-            const [boardResponse, listsResponse, tasksResponse] =
-                await Promise.all([
-                    api.get(`boards/boards/${currentBoardId}/`),
-                    api.get('boardlists/lists/'),
-                    api.get('tasks/tasks/')
-                ]);
+            const [
+                boardResponse,
+                listsResponse,
+                tasksResponse,
+                membersResponse
+            ] = await Promise.all([
+                api.get(`boards/boards/${currentBoardId}/`),
+                api.get('boardlists/lists/'),
+                api.get('tasks/tasks/'),
+                api.get(`workspaces/members/?workspace=${workspaceId}`)
+            ]);
 
             setBoard(boardResponse.data);
+
+            const allMembers = Array.isArray(membersResponse.data)
+                ? membersResponse.data
+                : membersResponse.data.results || [];
+
+            setWorkspaceMembers(
+                allMembers.filter(
+                    (member: WorkspaceMemberData) =>
+                        member.workspace === workspaceId
+                )
+            );
 
             const allLists = Array.isArray(listsResponse.data)
                 ? listsResponse.data
                 : listsResponse.data.results || [];
 
             const boardLists = allLists
-                .filter((list: BoardListData) => list.board === currentBoardId)
+                .filter(
+                    (list: BoardListData) =>
+                        list.board === currentBoardId
+                )
                 .sort(
                     (a: BoardListData, b: BoardListData) =>
                         a.position - b.position
@@ -142,7 +187,6 @@ function BoardDetails() {
             );
 
             setTasks(boardTasks);
-
         } catch (err) {
             console.error('Error loading board:', err);
             setError(
@@ -171,20 +215,14 @@ function BoardDetails() {
         try {
             socket = connectToBoardTasks(
                 currentBoardId,
-
                 (message: TaskWebSocketMessage) => {
-
                     if (message.board_id !== currentBoardId) {
                         return;
                     }
 
-                    // Every task or comment event refreshes activity history.
                     setActivityRefreshKey((previousKey) => previousKey + 1);
 
-                    // ----------------------------------
                     // COMMENT EVENTS
-                    // ----------------------------------
-
                     if (
                         message.action === 'COMMENT_CREATED' ||
                         message.action === 'COMMENT_UPDATED' ||
@@ -210,23 +248,17 @@ function BoardDetails() {
                         return;
                     }
 
-                    // ----------------------------------
                     // TASK EVENTS
-                    // ----------------------------------
-
                     const incomingTask =
                         message.task as unknown as TaskData;
 
                     setTasks((previousTasks) => {
-
-                        // DELETE TASK
                         if (message.action === 'DELETED') {
                             return previousTasks.filter(
                                 (task) => task.id !== incomingTask.id
                             );
                         }
 
-                        // Ignore malformed task events.
                         if (
                             typeof incomingTask.id !== 'number' ||
                             typeof incomingTask.board_list !== 'number'
@@ -236,17 +268,16 @@ function BoardDetails() {
 
                         const belongsToCurrentBoard =
                             listsRef.current.some(
-                                (list) => list.id === incomingTask.board_list
+                                (list) =>
+                                    list.id === incomingTask.board_list
                             );
 
-                        // If task moves outside this board, remove it.
                         if (!belongsToCurrentBoard) {
                             return previousTasks.filter(
                                 (task) => task.id !== incomingTask.id
                             );
                         }
 
-                        // CREATE, UPDATE OR MOVE TASK
                         const taskExists = previousTasks.some(
                             (task) => task.id === incomingTask.id
                         );
@@ -262,15 +293,10 @@ function BoardDetails() {
                         return [...previousTasks, incomingTask];
                     });
                 },
-
                 (event) => {
-                    console.error(
-                        'Real-time connection error:',
-                        event
-                    );
+                    console.error('Real-time connection error:', event);
                 }
             );
-
         } catch (err) {
             console.error(
                 'Unable to establish WebSocket connection:',
@@ -286,7 +312,6 @@ function BoardDetails() {
                 socket.close();
             }
         };
-
     }, [currentBoardId]);
 
     // ==========================================
@@ -320,7 +345,6 @@ function BoardDetails() {
             setShowListForm(false);
 
             await fetchBoardData();
-
         } catch (err: any) {
             console.error('Error creating column:', err);
             setError(
@@ -364,7 +388,6 @@ function BoardDetails() {
             setEditingListName('');
 
             await fetchBoardData();
-
         } catch (err: any) {
             console.error('Error updating column:', err);
             setError(
@@ -402,7 +425,6 @@ function BoardDetails() {
             await api.delete(`boardlists/lists/${list.id}/`);
 
             await fetchBoardData();
-
         } catch (err: any) {
             console.error('Error deleting column:', err);
             setError(
@@ -439,17 +461,20 @@ function BoardDetails() {
                 description: taskDescription.trim(),
                 board_list: listId,
                 priority: taskPriority,
-                due_date: taskDueDate || null
+                due_date: taskDueDate || null,
+                assigned_to: taskAssignedTo
+                    ? Number(taskAssignedTo)
+                    : null
             });
 
             setTaskTitle('');
             setTaskDescription('');
             setTaskPriority('MEDIUM');
             setTaskDueDate('');
+            setTaskAssignedTo('');
             setShowTaskForm(null);
 
             await fetchBoardData();
-
         } catch (err: any) {
             console.error('Error creating task:', err);
             setError(
@@ -461,17 +486,24 @@ function BoardDetails() {
         }
     };
 
-    // START EDITING TASK
+    // ==========================================
+    // EDIT TASK
+    // ==========================================
+
     const handleStartTaskEditing = (task: TaskData) => {
         setEditingTaskId(task.id);
         setEditTaskTitle(task.title);
         setEditTaskDescription(task.description || '');
         setEditTaskPriority(task.priority);
         setEditTaskDueDate(task.due_date || '');
+        setEditTaskAssignedTo(
+            task.assigned_to !== null
+                ? String(task.assigned_to)
+                : ''
+        );
         setError('');
     };
 
-    // UPDATE TASK
     const handleUpdateTask = async (
         e: FormEvent<HTMLFormElement>,
         taskId: number
@@ -491,7 +523,10 @@ function BoardDetails() {
                 title: editTaskTitle.trim(),
                 description: editTaskDescription.trim(),
                 priority: editTaskPriority,
-                due_date: editTaskDueDate || null
+                due_date: editTaskDueDate || null,
+                assigned_to: editTaskAssignedTo
+                    ? Number(editTaskAssignedTo)
+                    : null
             });
 
             setEditingTaskId(null);
@@ -499,9 +534,9 @@ function BoardDetails() {
             setEditTaskDescription('');
             setEditTaskPriority('MEDIUM');
             setEditTaskDueDate('');
+            setEditTaskAssignedTo('');
 
             await fetchBoardData();
-
         } catch (err: any) {
             console.error('Error updating task:', err);
             setError(
@@ -528,7 +563,6 @@ function BoardDetails() {
             await api.delete(`tasks/tasks/${task.id}/`);
 
             await fetchBoardData();
-
         } catch (err: any) {
             console.error('Error deleting task:', err);
             setError(
@@ -556,7 +590,6 @@ function BoardDetails() {
             });
 
             await fetchBoardData();
-
         } catch (err: any) {
             console.error('Error moving task:', err);
             setError(
@@ -566,6 +599,73 @@ function BoardDetails() {
         } finally {
             setMovingTaskId(null);
         }
+    };
+
+    // ==========================================
+    // SEARCH, FILTERS AND SORTING
+    // ==========================================
+
+    const filteredTasks = tasks
+        .filter((task) => {
+            const normalizedSearch = searchTerm.trim().toLowerCase();
+
+            const matchesSearch =
+                task.title.toLowerCase().includes(normalizedSearch) ||
+                (task.description || '')
+                    .toLowerCase()
+                    .includes(normalizedSearch);
+
+            const matchesPriority =
+                priorityFilter === 'ALL' ||
+                task.priority === priorityFilter;
+
+            const matchesAssigned =
+                assignedFilter === 'ALL' ||
+                (assignedFilter === 'UNASSIGNED'
+                    ? task.assigned_to === null
+                    : task.assigned_to === Number(assignedFilter));
+
+            const matchesColumn =
+                columnFilter === 'ALL' ||
+                task.board_list === Number(columnFilter);
+
+            return (
+                matchesSearch &&
+                matchesPriority &&
+                matchesAssigned &&
+                matchesColumn
+            );
+        })
+        .sort((a, b) => {
+            if (sortBy === 'DUE_ASC') {
+                if (!a.due_date) return 1;
+                if (!b.due_date) return -1;
+                return a.due_date.localeCompare(b.due_date);
+            }
+
+            if (sortBy === 'DUE_DESC') {
+                if (!a.due_date) return 1;
+                if (!b.due_date) return -1;
+                return b.due_date.localeCompare(a.due_date);
+            }
+
+            if (sortBy === 'NEWEST') {
+                return b.id - a.id;
+            }
+
+            if (sortBy === 'OLDEST') {
+                return a.id - b.id;
+            }
+
+            return a.position - b.position;
+        });
+
+    const resetFilters = () => {
+        setSearchTerm('');
+        setPriorityFilter('ALL');
+        setAssignedFilter('ALL');
+        setColumnFilter('ALL');
+        setSortBy('DEFAULT');
     };
 
     // PRIORITY STYLE
@@ -601,14 +701,14 @@ function BoardDetails() {
 
     return (
         <div style={styles.page}>
-
             {/* HEADER */}
             <div style={styles.header}>
                 <div>
                     <h1 style={styles.heading}>{board.name}</h1>
 
                     <p style={styles.subtitle}>
-                        {board.description || "Manage your team's tasks here."}
+                        {board.description ||
+                            "Manage your team's tasks here."}
                     </p>
                 </div>
 
@@ -624,17 +724,117 @@ function BoardDetails() {
 
             {error && <p style={styles.error}>{error}</p>}
 
+            {/* BOARD INFORMATION AND FILTERS */}
             <div style={styles.boardInfo}>
                 <h2 style={styles.sectionTitle}>Kanban Workspace</h2>
 
                 <p style={styles.subtitle}>
                     Track tasks as your team progresses through each stage.
                 </p>
+
+                {/* SEARCH AND FILTER PANEL */}
+                <div style={styles.filterPanel}>
+                    <h3 style={styles.filterTitle}>
+                        Search & Filter Tasks
+                    </h3>
+
+                    <div style={styles.filterGrid}>
+                        <input
+                            style={styles.filterInput}
+                            type="text"
+                            placeholder="Search task title or description..."
+                            value={searchTerm}
+                            onChange={(e) =>
+                                setSearchTerm(e.target.value)
+                            }
+                        />
+
+                        <select
+                            style={styles.filterInput}
+                            value={priorityFilter}
+                            onChange={(e) =>
+                                setPriorityFilter(e.target.value)
+                            }
+                        >
+                            <option value="ALL">All Priorities</option>
+                            <option value="HIGH">High Priority</option>
+                            <option value="MEDIUM">Medium Priority</option>
+                            <option value="LOW">Low Priority</option>
+                        </select>
+
+                        <select
+                            style={styles.filterInput}
+                            value={assignedFilter}
+                            onChange={(e) =>
+                                setAssignedFilter(e.target.value)
+                            }
+                        >
+                            <option value="ALL">All Members</option>
+                            <option value="UNASSIGNED">Unassigned</option>
+
+                            {workspaceMembers.map((member) => (
+                                <option
+                                    key={member.id}
+                                    value={member.user}
+                                >
+                                    Team member #{member.user}
+                                </option>
+                            ))}
+                        </select>
+
+                        <select
+                            style={styles.filterInput}
+                            value={columnFilter}
+                            onChange={(e) =>
+                                setColumnFilter(e.target.value)
+                            }
+                        >
+                            <option value="ALL">All Columns</option>
+
+                            {lists.map((list) => (
+                                <option
+                                    key={list.id}
+                                    value={list.id}
+                                >
+                                    {list.name}
+                                </option>
+                            ))}
+                        </select>
+
+                        <select
+                            style={styles.filterInput}
+                            value={sortBy}
+                            onChange={(e) =>
+                                setSortBy(e.target.value as SortOption)
+                            }
+                        >
+                            <option value="DEFAULT">Default Order</option>
+                            <option value="DUE_ASC">
+                                Due Date: Earliest First
+                            </option>
+                            <option value="DUE_DESC">
+                                Due Date: Latest First
+                            </option>
+                            <option value="NEWEST">Newest First</option>
+                            <option value="OLDEST">Oldest First</option>
+                        </select>
+
+                        <button
+                            style={styles.resetFilterButton}
+                            onClick={resetFilters}
+                        >
+                            Reset Filters
+                        </button>
+                    </div>
+
+                    <p style={styles.filterResult}>
+                        Showing {filteredTasks.length} of {tasks.length} tasks
+                    </p>
+                </div>
             </div>
 
             {/* KANBAN BOARD */}
             <div style={styles.kanbanContainer}>
-
                 {lists.length === 0 && (
                     <div style={styles.emptyState}>
                         <h3>No lists available</h3>
@@ -645,13 +845,12 @@ function BoardDetails() {
                 )}
 
                 {lists.map((list) => {
-                    const listTasks = tasks
-                        .filter((task) => task.board_list === list.id)
-                        .sort((a, b) => a.position - b.position);
+                    const listTasks = filteredTasks.filter(
+    (task) => task.board_list === list.id
+);
 
                     return (
                         <div key={list.id} style={styles.column}>
-
                             {/* COLUMN HEADER */}
                             <div style={styles.columnHeader}>
                                 <h3 style={styles.columnTitle}>
@@ -679,7 +878,9 @@ function BoardDetails() {
                                         style={styles.input}
                                         value={editingListName}
                                         onChange={(e) =>
-                                            setEditingListName(e.target.value)
+                                            setEditingListName(
+                                                e.target.value
+                                            )
                                         }
                                         required
                                         autoFocus
@@ -722,7 +923,9 @@ function BoardDetails() {
                                         onClick={() =>
                                             handleDeleteList(list)
                                         }
-                                        disabled={deletingListId === list.id}
+                                        disabled={
+                                            deletingListId === list.id
+                                        }
                                     >
                                         {deletingListId === list.id
                                             ? 'Deleting...'
@@ -774,6 +977,30 @@ function BoardDetails() {
                                     />
 
                                     <label style={styles.label}>
+                                        Assign to team member
+                                    </label>
+
+                                    <select
+                                        style={styles.input}
+                                        value={taskAssignedTo}
+                                        onChange={(e) =>
+                                            setTaskAssignedTo(e.target.value)
+                                        }
+                                    >
+                                        <option value="">Unassigned</option>
+
+                                        {workspaceMembers.map((member) => (
+                                            <option
+                                                key={member.id}
+                                                value={member.user}
+                                            >
+                                                Team member #{member.user} (
+                                                {member.role})
+                                            </option>
+                                        ))}
+                                    </select>
+
+                                    <label style={styles.label}>
                                         Priority
                                     </label>
 
@@ -820,7 +1047,11 @@ function BoardDetails() {
                             {/* TASK CARDS */}
                             {listTasks.length === 0 ? (
                                 <p style={styles.emptyText}>
-                                    No tasks yet.
+                                    {tasks.some(
+                                        (task) => task.board_list === list.id
+                                    )
+                                        ? 'No tasks match these filters.'
+                                        : 'No tasks yet.'}
                                 </p>
                             ) : (
                                 listTasks.map((task) => (
@@ -869,6 +1100,37 @@ function BoardDetails() {
                                                 />
 
                                                 <label style={styles.label}>
+                                                    Assign to team member
+                                                </label>
+
+                                                <select
+                                                    style={styles.input}
+                                                    value={editTaskAssignedTo}
+                                                    onChange={(e) =>
+                                                        setEditTaskAssignedTo(
+                                                            e.target.value
+                                                        )
+                                                    }
+                                                >
+                                                    <option value="">
+                                                        Unassigned
+                                                    </option>
+
+                                                    {workspaceMembers.map(
+                                                        (member) => (
+                                                            <option
+                                                                key={member.id}
+                                                                value={member.user}
+                                                            >
+                                                                Team member #
+                                                                {member.user} (
+                                                                {member.role})
+                                                            </option>
+                                                        )
+                                                    )}
+                                                </select>
+
+                                                <label style={styles.label}>
                                                     Priority
                                                 </label>
 
@@ -884,9 +1146,15 @@ function BoardDetails() {
                                                         )
                                                     }
                                                 >
-                                                    <option value="LOW">Low</option>
-                                                    <option value="MEDIUM">Medium</option>
-                                                    <option value="HIGH">High</option>
+                                                    <option value="LOW">
+                                                        Low
+                                                    </option>
+                                                    <option value="MEDIUM">
+                                                        Medium
+                                                    </option>
+                                                    <option value="HIGH">
+                                                        High
+                                                    </option>
                                                 </select>
 
                                                 <label style={styles.label}>
@@ -953,12 +1221,21 @@ function BoardDetails() {
                                                     Task #{task.id}
                                                 </p>
 
+                                                <p style={styles.taskId}>
+                                                    Assigned to:{' '}
+                                                    {task.assigned_to
+                                                        ? `Team member #${task.assigned_to}`
+                                                        : 'Unassigned'}
+                                                </p>
+
                                                 {/* TASK ACTIONS */}
                                                 <div style={styles.taskActions}>
                                                     <button
                                                         style={styles.editTaskButton}
                                                         onClick={() =>
-                                                            handleStartTaskEditing(task)
+                                                            handleStartTaskEditing(
+                                                                task
+                                                            )
                                                         }
                                                     >
                                                         Edit Task
@@ -967,13 +1244,17 @@ function BoardDetails() {
                                                     <button
                                                         style={styles.deleteTaskButton}
                                                         onClick={() =>
-                                                            handleDeleteTask(task)
+                                                            handleDeleteTask(
+                                                                task
+                                                            )
                                                         }
                                                         disabled={
-                                                            deletingTaskId === task.id
+                                                            deletingTaskId ===
+                                                            task.id
                                                         }
                                                     >
-                                                        {deletingTaskId === task.id
+                                                        {deletingTaskId ===
+                                                        task.id
                                                             ? 'Deleting...'
                                                             : 'Delete'}
                                                     </button>
@@ -993,18 +1274,22 @@ function BoardDetails() {
                                                     onChange={(e) =>
                                                         handleMoveTask(
                                                             task,
-                                                            Number(e.target.value)
+                                                            Number(
+                                                                e.target.value
+                                                            )
                                                         )
                                                     }
                                                 >
-                                                    {lists.map((destination) => (
-                                                        <option
-                                                            key={destination.id}
-                                                            value={destination.id}
-                                                        >
-                                                            {destination.name}
-                                                        </option>
-                                                    ))}
+                                                    {lists.map(
+                                                        (destination) => (
+                                                            <option
+                                                                key={destination.id}
+                                                                value={destination.id}
+                                                            >
+                                                                {destination.name}
+                                                            </option>
+                                                        )
+                                                    )}
                                                 </select>
 
                                                 {movingTaskId === task.id && (
@@ -1016,7 +1301,9 @@ function BoardDetails() {
                                                 {/* TASK COMMENTS */}
                                                 <TaskComments
                                                     taskId={task.id}
-                                                    realtimeEvent={realtimeCommentEvent}
+                                                    realtimeEvent={
+                                                        realtimeCommentEvent
+                                                    }
                                                 />
                                             </>
                                         )}
@@ -1089,11 +1376,9 @@ function BoardDetails() {
                 workspaceId={workspaceId}
                 refreshKey={activityRefreshKey}
             />
-
         </div>
     );
 }
-
 
 // ==========================================
 // WARM TERRACOTTA STYLES
@@ -1138,6 +1423,48 @@ const styles: { [key: string]: CSSProperties } = {
     sectionTitle: {
         color: '#593528',
         marginBottom: '5px'
+    },
+    filterPanel: {
+        backgroundColor: '#FFFCF8',
+        padding: '20px',
+        borderRadius: '12px',
+        border: '1px solid #D9C5B5',
+        marginTop: '20px',
+        marginBottom: '20px'
+    },
+    filterTitle: {
+        color: '#593528',
+        marginTop: 0,
+        marginBottom: '15px',
+        fontSize: '17px'
+    },
+    filterGrid: {
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+        gap: '12px'
+    },
+    filterInput: {
+        width: '100%',
+        padding: '11px',
+        border: '1px solid #D9C5B5',
+        borderRadius: '7px',
+        backgroundColor: '#FFFCF8',
+        color: '#49352D',
+        boxSizing: 'border-box'
+    },
+    resetFilterButton: {
+        padding: '11px',
+        backgroundColor: '#593528',
+        color: '#FFFCF8',
+        border: 'none',
+        borderRadius: '7px',
+        cursor: 'pointer'
+    },
+    filterResult: {
+        color: '#806B5F',
+        fontSize: '13px',
+        marginBottom: 0,
+        marginTop: '14px'
     },
     kanbanContainer: {
         display: 'flex',

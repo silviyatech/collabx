@@ -23,6 +23,10 @@ DEBUG = True
 ALLOWED_HOSTS = []
 
 
+# GEMINI AI CONFIGURATION
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
+
+
 # APPLICATIONS
 INSTALLED_APPS = [
     'daphne',
@@ -40,6 +44,7 @@ INSTALLED_APPS = [
     'boards',
     'boardlists',
     'tasks',
+    'notifications',
     'channels',
 ]
 

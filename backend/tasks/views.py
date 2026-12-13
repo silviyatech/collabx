@@ -1,13 +1,16 @@
 
 from django.db.models import Q
+from django.utils import timezone
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 
 from rest_framework import viewsets, permissions
+from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission
 from rest_framework.filters import SearchFilter, OrderingFilter
+from rest_framework.response import Response
 
 from .models import Task, TaskComment, TaskActivity
 
@@ -23,6 +26,8 @@ from boards.permissions import (
 )
 
 from workspaces.models import WorkspaceMember
+from notifications.models import Notification
+from notifications.utils import send_realtime_notification
 
 
 # ==========================================
@@ -116,6 +121,106 @@ class TaskViewSet(viewsets.ModelViewSet):
 
         return queryset
 
+    # ==========================================
+    # PROJECT ANALYTICS
+    # ==========================================
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='analytics'
+    )
+    def analytics(self, request):
+
+        queryset = self.get_queryset().select_related(
+            'board_list'
+        )
+
+        # Optional board filter
+        board_id = request.query_params.get('board_id')
+
+        if board_id:
+            queryset = queryset.filter(
+                board_list__board_id=board_id
+            )
+
+        total_tasks = queryset.count()
+
+        completed = 0
+        in_progress = 0
+        pending = 0
+        overdue = 0
+
+        high_priority = 0
+        medium_priority = 0
+        low_priority = 0
+
+        today = timezone.localdate()
+
+        tasks = queryset.values(
+            'priority',
+            'due_date',
+            'board_list__name'
+        )
+
+        for task in tasks:
+
+            column_name = (
+                task['board_list__name'] or ''
+            ).lower()
+
+            # Determine task status using Kanban column name
+            if 'done' in column_name or 'complete' in column_name:
+                completed += 1
+
+            elif 'progress' in column_name:
+                in_progress += 1
+
+            else:
+                pending += 1
+
+            # Priority breakdown
+            if task['priority'] == 'HIGH':
+                high_priority += 1
+
+            elif task['priority'] == 'MEDIUM':
+                medium_priority += 1
+
+            elif task['priority'] == 'LOW':
+                low_priority += 1
+
+            # Overdue tasks exclude completed tasks
+            if (
+                task['due_date'] and
+                task['due_date'] < today and
+                'done' not in column_name and
+                'complete' not in column_name
+            ):
+                overdue += 1
+
+        completion_percentage = (
+            round((completed / total_tasks) * 100, 2)
+            if total_tasks > 0
+            else 0
+        )
+
+        return Response({
+            'total_tasks': total_tasks,
+
+            'completed_tasks': completed,
+            'in_progress_tasks': in_progress,
+            'pending_tasks': pending,
+            'overdue_tasks': overdue,
+
+            'completion_percentage': completion_percentage,
+
+            'priority_breakdown': {
+                'HIGH': high_priority,
+                'MEDIUM': medium_priority,
+                'LOW': low_priority
+            }
+        })
+
     def is_workspace_member(self, user, workspace):
 
         return (
@@ -135,6 +240,10 @@ class TaskViewSet(viewsets.ModelViewSet):
             raise ValidationError(
                 "You can only assign tasks to workspace members."
             )
+
+    # ==========================================
+    # CREATE TASK
+    # ==========================================
 
     def perform_create(self, serializer):
 
@@ -160,6 +269,21 @@ class TaskViewSet(viewsets.ModelViewSet):
 
         task = serializer.save(created_by=self.request.user)
 
+        if assigned_to and assigned_to.id != self.request.user.id:
+
+            notification = Notification.objects.create(
+                recipient=assigned_to,
+                sender=self.request.user,
+                task=task,
+                workspace=workspace,
+                notification_type=Notification.NotificationType.TASK_ASSIGNED,
+                message=(
+                    f"You have been assigned a new task: '{task.title}'."
+                )
+            )
+
+            send_realtime_notification(notification)
+
         TaskActivity.objects.create(
             task=task,
             workspace=workspace,
@@ -175,11 +299,17 @@ class TaskViewSet(viewsets.ModelViewSet):
             self.get_serializer(task).data
         )
 
+    # ==========================================
+    # UPDATE TASK
+    # ==========================================
+
     def perform_update(self, serializer):
 
         instance = self.get_object()
 
         old_list = instance.board_list
+
+        old_assigned_to_id = instance.assigned_to_id
 
         new_list = serializer.validated_data.get(
             'board_list',
@@ -209,6 +339,25 @@ class TaskViewSet(viewsets.ModelViewSet):
         task = serializer.save()
 
         new_board_id = task.board_list.board_id
+
+        if (
+            task.assigned_to and
+            task.assigned_to_id != old_assigned_to_id and
+            task.assigned_to_id != self.request.user.id
+        ):
+
+            notification = Notification.objects.create(
+                recipient=task.assigned_to,
+                sender=self.request.user,
+                task=task,
+                workspace=new_workspace,
+                notification_type=Notification.NotificationType.TASK_ASSIGNED,
+                message=(
+                    f"You have been assigned a task: '{task.title}'."
+                )
+            )
+
+            send_realtime_notification(notification)
 
         if old_list.id != new_list.id:
 
@@ -254,6 +403,10 @@ class TaskViewSet(viewsets.ModelViewSet):
                 action,
                 task_data
             )
+
+    # ==========================================
+    # DELETE TASK
+    # ==========================================
 
     def perform_destroy(self, instance):
 

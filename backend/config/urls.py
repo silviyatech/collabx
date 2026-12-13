@@ -1,3 +1,4 @@
+
 from django.contrib import admin
 from django.urls import path, include
 
@@ -17,5 +18,9 @@ urlpatterns = [
     # Kanban List Management APIs
     path('api/boardlists/', include('boardlists.urls')),
 
+    # Task Management APIs
     path('api/tasks/', include('tasks.urls')),
+
+    # Notification APIs
+    path('api/notifications/', include('notifications.urls')),
 ]
