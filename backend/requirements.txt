@@ -16,3 +16,4 @@ tzdata==2026.6
 daphne
 whitenoise
 dj-database-url==2.3.0
+google-genai==3.9.0
