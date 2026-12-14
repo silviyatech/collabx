@@ -1,6 +1,7 @@
 
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
+from django.db import transaction
 
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
@@ -51,8 +52,15 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
             Q(members__user=self.request.user)
         ).distinct()
 
+    @transaction.atomic
     def perform_create(self, serializer):
-        serializer.save(owner=self.request.user)
+        workspace = serializer.save(owner=self.request.user)
+
+        WorkspaceMember.objects.create(
+            workspace=workspace,
+            user=self.request.user,
+            role=WorkspaceMember.Role.OWNER
+        )
 
     @action(detail=True, methods=['post'])
     def promote_to_admin(self, request, pk=None):
@@ -85,7 +93,6 @@ class WorkspaceMemberViewSet(viewsets.ModelViewSet):
     serializer_class = WorkspaceMemberSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    # Members can be listed, added and removed.
     http_method_names = ['get', 'post', 'delete', 'head', 'options']
 
     def get_queryset(self):
