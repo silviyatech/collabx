@@ -12,9 +12,21 @@ export const connectToNotifications = (
         throw new Error('Authentication token not found. Please log in.');
     }
 
-    const socket = new WebSocket(
-        `ws://127.0.0.1:8000/ws/notifications/?token=${encodeURIComponent(token)}`
-    );
+    // Read the API URL from the Vite environment variable.
+    const apiBaseUrl =
+        import.meta.env.VITE_API_BASE_URL ||
+        'http://127.0.0.1:8000/api/';
+
+    // Convert HTTP URL into the corresponding WebSocket URL.
+    const backendUrl = new URL(apiBaseUrl);
+
+    const wsProtocol =
+        backendUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+
+    const socketUrl =
+        `${wsProtocol}//${backendUrl.host}/ws/notifications/?token=${encodeURIComponent(token)}`;
+
+    const socket = new WebSocket(socketUrl);
 
     socket.onopen = () => {
         console.log('Real-time notification WebSocket connected successfully.');

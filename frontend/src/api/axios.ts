@@ -2,21 +2,26 @@
 import axios from 'axios';
 import type { InternalAxiosRequestConfig } from 'axios';
 
-// Allow Axios requests to track whether they have already been retried.
+// Track whether a request has already been retried.
 declare module 'axios' {
     interface InternalAxiosRequestConfig {
         _retry?: boolean;
     }
 }
 
+// API base URL from Vercel environment variables.
+const API_BASE_URL =
+    import.meta.env.VITE_API_BASE_URL ||
+    'http://127.0.0.1:8000/api/';
+
 const api = axios.create({
-    baseURL: 'http://127.0.0.1:8000/api/',
+    baseURL: API_BASE_URL,
     headers: {
         'Content-Type': 'application/json',
     },
 });
 
-// Attach the access token to every API request.
+// Attach access token to every API request.
 api.interceptors.request.use(
     (config) => {
         const token = localStorage.getItem('access_token');
@@ -27,9 +32,7 @@ api.interceptors.request.use(
 
         return config;
     },
-    (error) => {
-        return Promise.reject(error);
-    }
+    (error) => Promise.reject(error)
 );
 
 // Automatically refresh expired access tokens.
@@ -52,9 +55,8 @@ api.interceptors.response.use(
                 originalRequest._retry = true;
 
                 try {
-                    // Request a new access token using the refresh token.
-                    const response = await axios.post(
-                        'http://127.0.0.1:8000/api/users/token/refresh/',
+                    const response = await api.post(
+                        'users/token/refresh/',
                         {
                             refresh: refreshToken,
                         }
@@ -62,10 +64,11 @@ api.interceptors.response.use(
 
                     const newAccessToken = response.data.access;
 
-                    // Save the new access token.
-                    localStorage.setItem('access_token', newAccessToken);
+                    localStorage.setItem(
+                        'access_token',
+                        newAccessToken
+                    );
 
-                    // Save a rotated refresh token if Django returns one.
                     if (response.data.refresh) {
                         localStorage.setItem(
                             'refresh_token',
@@ -73,14 +76,12 @@ api.interceptors.response.use(
                         );
                     }
 
-                    // Retry the original failed request.
                     originalRequest.headers.Authorization =
                         `Bearer ${newAccessToken}`;
 
                     return api(originalRequest);
 
                 } catch (refreshError) {
-                    // Refresh token is also invalid or expired.
                     localStorage.removeItem('access_token');
                     localStorage.removeItem('refresh_token');
 
