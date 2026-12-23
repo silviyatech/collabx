@@ -1,0 +1,19 @@
+﻿{
+  "name": "CollabX - Team Collaboration",
+  "short_name": "CollabX",
+  "description": "Your team's collaboration workspace.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FFF8F2",
+  "theme_color": "#C66B4E",
+  "icons": [
+    {
+      "src": "/collabx-icon.png",
+      "sizes": "any",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
